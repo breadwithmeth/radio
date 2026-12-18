@@ -1,0 +1,44 @@
+# Деплой в Coolify: New Resource → Docker Compose (из Git-репозитория).
+# Домен задаётся в UI: у сервиса app → Domains → https://radio.gradusy24.kz:4000
+# (:4000 — внутренний порт контейнера, снаружи будет обычный 443).
+services:
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://radio:${SERVICE_PASSWORD_POSTGRES}@postgres:5432/radio
+      # Генерируется Coolify, смотреть в Environment Variables — это пароль входа в админку
+      ADMIN_TOKEN: ${SERVICE_PASSWORD_64_ADMIN}
+      MUSIC_LUFS: ${MUSIC_LUFS:--16}
+      AD_LUFS: ${AD_LUFS:--15}
+    volumes:
+      # нормализованные аудиофайлы — постоянное хранилище
+      - storage:/data/storage
+      # папка для массового импорта: залить файлы на сервер в /srv/radio-inbox
+      - /srv/radio-inbox:/data/inbox
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: radio
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_POSTGRES}
+      POSTGRES_DB: radio
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U radio -d radio"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  storage:
+  pgdata:

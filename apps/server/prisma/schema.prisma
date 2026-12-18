@@ -1,0 +1,167 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TrackKind {
+  MUSIC
+  AD
+  JINGLE
+}
+
+enum AdMode {
+  INTERVAL_TRACKS
+  INTERVAL_MINUTES
+  FIXED_TIMES
+}
+
+enum PlaySource {
+  MUSIC
+  AD
+  ANNOUNCE
+}
+
+model Group {
+  id        String       @id @default(cuid())
+  name      String
+  locations Location[]
+  schedules Schedule[]
+  adTargets AdTarget[]
+  createdAt DateTime     @default(now())
+}
+
+model Location {
+  id                String     @id @default(cuid())
+  name              String
+  address           String?
+  groupId           String?
+  group             Group?     @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  /// Токен плеера, вводится при установке на точке
+  token             String     @unique
+  volume            Int        @default(70)
+  defaultPlaylistId String?
+  defaultPlaylist   Playlist?  @relation(fields: [defaultPlaylistId], references: [id], onDelete: SetNull)
+  lastSeenAt        DateTime?
+  createdAt         DateTime   @default(now())
+  schedules         Schedule[]
+  adTargets         AdTarget[]
+  playLogs          PlayLog[]
+}
+
+model Track {
+  id          String            @id @default(cuid())
+  title       String
+  artist      String?
+  kind        TrackKind         @default(MUSIC)
+  /// sha256 нормализованного файла, файл хранится как <hash>.mp3
+  hash        String            @unique
+  sizeBytes   Int
+  durationMs  Int
+  createdAt   DateTime          @default(now())
+  playlists   PlaylistItem[]
+  campaigns   AdCampaignTrack[]
+  playLogs    PlayLog[]
+}
+
+model Playlist {
+  id         String         @id @default(cuid())
+  name       String
+  shuffle    Boolean        @default(true)
+  items      PlaylistItem[]
+  schedules  Schedule[]
+  defaultFor Location[]
+  createdAt  DateTime       @default(now())
+}
+
+model PlaylistItem {
+  playlistId String
+  trackId    String
+  position   Int
+  playlist   Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  track      Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@id([playlistId, trackId])
+}
+
+/// Какой плейлист играет в какое время. Без locationId и groupId — для всех точек.
+model Schedule {
+  id          String    @id @default(cuid())
+  name        String
+  playlistId  String
+  playlist    Playlist  @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  locationId  String?
+  location    Location? @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  groupId     String?
+  group       Group?    @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  daysMask    Int       @default(127)
+  startMinute Int
+  endMinute   Int
+  priority    Int       @default(0)
+  enabled     Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+}
+
+model AdCampaign {
+  id          String            @id @default(cuid())
+  name        String
+  enabled     Boolean           @default(true)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  daysMask    Int               @default(127)
+  startMinute Int               @default(0)
+  endMinute   Int               @default(0)
+  mode        AdMode
+  everyN      Int?
+  atTimes     Int[]
+  maxPerHour  Int?
+  priority    Int               @default(0)
+  tracks      AdCampaignTrack[]
+  /// Пусто — кампания идёт на всех точках
+  targets     AdTarget[]
+  playLogs    PlayLog[]
+  createdAt   DateTime          @default(now())
+}
+
+model AdCampaignTrack {
+  campaignId String
+  trackId    String
+  position   Int
+  campaign   AdCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  track      Track      @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@id([campaignId, trackId])
+}
+
+model AdTarget {
+  id         String     @id @default(cuid())
+  campaignId String
+  campaign   AdCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  locationId String?
+  location   Location?  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  groupId    String?
+  group      Group?     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+}
+
+/// Лог воспроизведения — основа отчётов для рекламодателей (proof-of-play)
+model PlayLog {
+  /// id генерирует плеер — повторная отправка не создаёт дублей
+  id         String      @id
+  locationId String
+  location   Location    @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  trackId    String
+  track      Track       @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  campaignId String?
+  campaign   AdCampaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  source     PlaySource
+  startedAt  DateTime
+  playedMs   Int
+  completed  Boolean
+  receivedAt DateTime    @default(now())
+
+  @@index([locationId, startedAt])
+  @@index([campaignId, startedAt])
+}
