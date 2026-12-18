@@ -70,7 +70,11 @@ export async function cleanupCache(m: Manifest, keep: Set<string> = new Set()) {
   const needed = new Set(m.tracks.map((t) => t.hash));
   for (const hash of [...cached]) {
     if (needed.has(hash) || keep.has(hash)) continue;
-    await fsp.rm(cachePath(hash), { force: true });
-    cached.delete(hash);
+    try {
+      await fsp.rm(cachePath(hash), { force: true });
+      cached.delete(hash);
+    } catch {
+      // файл ещё открыт (Windows) — удалим при следующей синхронизации
+    }
   }
 }

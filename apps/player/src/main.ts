@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, powerSaveBlocker } from 'electron';
 import { io, type Socket } from 'socket.io-client';
-import { createEngineState, nextItem, type EngineState, type Manifest, type ManifestTrack, type PlayerCommand, type PlayerStatus } from '@radio/core';
+import { activePlaylistId, createEngineState, nextItem, type EngineState, type Manifest, type ManifestTrack, type PlayerCommand, type PlayerStatus } from '@radio/core';
 import { appendLog, flushLogs } from './logs';
 import { cachePath, readJson, writeJson, type Config } from './store';
 import { cached, cleanupCache, download, downloadAll, fetchManifest, scanCache } from './sync';
@@ -40,6 +40,7 @@ interface Current {
   track: ManifestTrack;
   source: 'MUSIC' | 'AD';
   campaignId: string | null;
+  playlistId: string | null;
   startedAt: Date;
 }
 let current: Current | null = null;
@@ -94,8 +95,8 @@ function playNext() {
     idleTimer = setTimeout(playNext, IDLE_RETRY); // ждём расписания или докачки
     return;
   }
-  const { track, source, campaignId } = r.item;
-  current = { logId: randomUUID(), track, source, campaignId, startedAt: new Date() };
+  const { track, source, campaignId, playlistId } = r.item;
+  current = { logId: randomUUID(), track, source, campaignId, playlistId, startedAt: new Date() };
   sendPlay();
   pushStatus();
 }
@@ -196,11 +197,25 @@ async function handleCommand(cmd: PlayerCommand) {
 
 // ---------------- Синхронизация ----------------
 
-let syncing = false;
-/** Возвращает true, если удалось получить манифест (сервер доступен и токен верный) */
-async function sync(): Promise<boolean> {
-  if (!cfg || syncing) return false;
-  syncing = true;
+let syncing: Promise<boolean> | null = null;
+let syncQueued = false;
+/**
+ * Получает свежий манифест и сразу применяет его. Докачка файлов идёт отдельно (downloadMissing),
+ * чтобы долгая загрузка не задерживала изменения расписания и рекламы.
+ * Возвращает true, если удалось получить манифест (сервер доступен и токен верный).
+ */
+function sync(): Promise<boolean> {
+  if (!cfg) return Promise.resolve(false);
+  if (syncing) {
+    syncQueued = true; // изменение пришло во время запроса — повторим сразу после
+    return syncing;
+  }
+  syncing = doSync();
+  return syncing;
+}
+
+async function doSync(): Promise<boolean> {
+  if (!cfg) return false;
   try {
     let m: Manifest;
     try {
@@ -209,24 +224,65 @@ async function sync(): Promise<boolean> {
       lastError = `Нет связи с сервером: ${(e as Error).message}`;
       return false;
     }
+    if (lastError.startsWith('Нет связи')) lastError = '';
     if (m.version !== manifest?.version) {
       manifest = m;
       writeJson('manifest.json', m);
       if (m.location.volume !== volume) await handleCommand({ type: 'volume', value: m.location.volume });
+      enforceSchedule();
     }
+    if (!m.tracks.length) lastError = 'Для точки нет треков: назначьте ей плейлист с музыкой в админке.';
+    void downloadMissing();
+    if (!current && !paused) playNext();
+    return true;
+  } finally {
+    syncing = null;
+    pushStatus();
+    if (syncQueued) {
+      syncQueued = false;
+      void sync();
+    }
+  }
+}
+
+let downloading = false;
+let downloadQueued = false;
+async function downloadMissing() {
+  if (!cfg || !manifest) return;
+  if (downloading) {
+    downloadQueued = true;
+    return;
+  }
+  downloading = true;
+  try {
+    const m = manifest;
     const { failed, firstError } = await downloadAll(cfg, m, () => {
       pushStatus();
       if (!current && !paused) playNext(); // первый трек готов — начинаем играть
     });
+    if (m !== manifest) return; // пока качали, пришёл новый манифест — им займётся следующий проход
     await cleanupCache(m, announceKeep);
-    lastError = failed ? `Не скачано ${failed} из ${m.tracks.length} файлов (${firstError}). Остальное играет.` : '';
-    if (!m.tracks.length) lastError = 'Для точки нет треков: назначьте ей плейлист с музыкой в админке.';
+    if (m.tracks.length) lastError = failed ? `Не скачано ${failed} из ${m.tracks.length} файлов (${firstError}). Остальное играет.` : '';
     if (!current && !paused) playNext();
-    return true;
+  } catch (e) {
+    lastError = `Загрузка файлов: ${(e as Error).message}`;
   } finally {
-    syncing = false;
+    downloading = false;
     pushStatus();
+    if (downloadQueued) {
+      downloadQueued = false;
+      void downloadMissing();
+    }
   }
+}
+
+/**
+ * Если по расписанию сейчас должен играть другой плейлист (или тишина), а играет музыка
+ * из прежнего — плавно завершаем трек, не дожидаясь его конца. Рекламу не прерываем.
+ */
+function enforceSchedule() {
+  if (!manifest || !current || paused || current.source !== 'MUSIC') return;
+  if (activePlaylistId(manifest, new Date()) !== current.playlistId) send('player:skip');
 }
 
 function connect() {
@@ -316,6 +372,7 @@ app.whenReady().then(() => {
   setInterval(() => void sync(), SYNC_INTERVAL);
   setInterval(() => cfg && void flushLogs(cfg), LOG_FLUSH_INTERVAL);
   setInterval(pushStatus, 30_000);
+  setInterval(enforceSchedule, 15_000); // окно расписания закончилось — музыка останавливается вовремя
 });
 
 app.on('before-quit', () => {
